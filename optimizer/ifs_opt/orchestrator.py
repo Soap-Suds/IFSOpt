@@ -116,6 +116,11 @@ class TrainingConfig:
     lr_b: float = 0.001
     min_prob: float = 1e-6
 
+    # Parameter update flags
+    update_A: bool = True  # Whether to update A matrix
+    update_b: bool = True  # Whether to update b vector
+    update_p: bool = True  # Whether to update p vector
+
     # Optimization
     num_steps: int = 100
     verbose_freq: int = 10
@@ -126,7 +131,8 @@ class TrainingConfig:
             self.d, self.loss_type, self.fixed_measure_eps, self.fixed_measure_max_iter,
             self.sinkhorn_eps, self.sinkhorn_threshold, self.sinkhorn_max_iter,
             self.mmd_bandwidths, self.mmd_num_kernels,
-            self.num_power_series_terms, self.lr_p, self.lr_A, self.lr_b
+            self.num_power_series_terms, self.lr_p, self.lr_A, self.lr_b,
+            self.update_A, self.update_b, self.update_p
         ))
 
 
@@ -314,11 +320,17 @@ def create_train_step(
         # Process F gradients (vector fields -> matrix gradients)
         grad_F = _process_all_F_gradients(Fgrads, static_grids.coord_grid, d)
 
-        # Update F (gradient descent)
-        F_new = _gradient_descent_F_uniform(state.F, -grad_F, config.lr_A, config.lr_b)
+        # Update F (gradient descent) - conditionally based on flags
+        # Set learning rates to 0 if update is disabled
+        lr_A_effective = config.lr_A if config.update_A else 0.0
+        lr_b_effective = config.lr_b if config.update_b else 0.0
+        F_new = _gradient_descent_F_uniform(state.F, -grad_F, lr_A_effective, lr_b_effective)
 
-        # Update p (mirror descent)
-        p_new = _mirror_descent_p_uniform(state.p, -pgrad, config.lr_p, config.min_prob)
+        # Update p (mirror descent) - conditionally based on flag
+        if config.update_p:
+            p_new = _mirror_descent_p_uniform(state.p, -pgrad, config.lr_p, config.min_prob)
+        else:
+            p_new = state.p  # Keep p unchanged
 
         # ====================================================================
         # STEP 5: Create New State
@@ -399,7 +411,10 @@ class IFSOptimizer:
             default_lr_A=config.lr_A,
             default_lr_b=config.lr_b,
             min_prob=config.min_prob,
-            check_gradients=False  # Disable for speed in training loop
+            check_gradients=False,  # Disable for speed in training loop
+            update_A=config.update_A,
+            update_b=config.update_b,
+            update_p=config.update_p
         )
 
         # Create Sinkhorn solver (imported lazily)
@@ -575,6 +590,17 @@ class IFSOptimizer:
             print(f"  Number of transforms: {self.n_transforms}")
             print(f"  Number of steps: {num_steps}")
             print(f"  Learning rates: lr_A={self.config.lr_A}, lr_b={self.config.lr_b}, lr_p={self.config.lr_p}")
+
+            # Show which parameters are being updated
+            update_params = []
+            if self.config.update_A:
+                update_params.append("A")
+            if self.config.update_b:
+                update_params.append("b")
+            if self.config.update_p:
+                update_params.append("p")
+            print(f"  Updating parameters: {', '.join(update_params) if update_params else 'None (all frozen)'}")
+
             print()
             print(f"{'Step':>6} | {'Loss':>12} | {'Step Time':>10} | {'Total Time':>10}")
             print("-" * 70)

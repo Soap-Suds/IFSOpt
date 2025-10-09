@@ -306,7 +306,10 @@ class ParameterUpdater:
                  min_prob: float = 1e-6,
                  check_gradients: bool = True,
                  gradient_threshold_p: float = 10.0,
-                 gradient_threshold_F: float = 10.0):
+                 gradient_threshold_F: float = 10.0,
+                 update_A: bool = True,
+                 update_b: bool = True,
+                 update_p: bool = True):
         """
         Initialize parameter updater.
 
@@ -319,6 +322,9 @@ class ParameterUpdater:
             check_gradients: Whether to monitor gradient magnitudes
             gradient_threshold_p: Warn if |grad_p| > this value
             gradient_threshold_F: Warn if |grad_F| > this value
+            update_A: Whether to update A matrix (if False, A is frozen)
+            update_b: Whether to update b vector (if False, b is frozen)
+            update_p: Whether to update p vector (if False, p is frozen)
         """
         self.d = d
         self.default_lr_p = default_lr_p
@@ -328,6 +334,9 @@ class ParameterUpdater:
         self.check_gradients = check_gradients
         self.gradient_threshold_p = gradient_threshold_p
         self.gradient_threshold_F = gradient_threshold_F
+        self._update_A = update_A
+        self._update_b = update_b
+        self._update_p = update_p
 
         # Pre-compute coordinate grid for F gradient processing
         self.coord_grid = _create_coord_grid(d)
@@ -380,6 +389,10 @@ class ParameterUpdater:
         Returns:
             Updated probability vector (n,)
         """
+        # If p update is disabled, return p unchanged
+        if not self._update_p:
+            return p
+
         # Handle learning rate
         if eta_p is None:
             eta_p = self.default_lr_p
@@ -432,11 +445,20 @@ class ParameterUpdater:
         Returns:
             Updated F (n, 3, 3)
         """
-        # Handle learning rates
+        # If both A and b updates are disabled, return F unchanged
+        if not self._update_A and not self._update_b:
+            return F
+
+        # Handle learning rates - set to 0 if update is disabled
         if eta_A is None:
-            eta_A = self.default_lr_A
+            eta_A = self.default_lr_A if self._update_A else 0.0
+        else:
+            eta_A = eta_A if self._update_A else 0.0
+
         if eta_b is None:
-            eta_b = self.default_lr_b
+            eta_b = self.default_lr_b if self._update_b else 0.0
+        else:
+            eta_b = eta_b if self._update_b else 0.0
 
         # Convert to appropriate format
         if isinstance(eta_A, (list, tuple)):
