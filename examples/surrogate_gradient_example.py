@@ -15,7 +15,11 @@ sys.path.insert(0, '/home/spud/IFSOpt')
 import jax
 import jax.numpy as jnp
 import numpy as np
-from surrogate_gradients import SurrogateGradientSolver
+from surrogate_gradients import (
+    SurrogateGradientSolver,
+    compute_auxiliary_potential,
+    compute_gradient_field
+)
 
 
 def main():
@@ -71,19 +75,20 @@ def main():
     print("\n[4] Simulating optimization loop...")
     print("    (In practice, you'd compute these from actual OT solver)")
 
-    # Dummy OT potentials (in practice, from Sinkhorn solver)
-    # These would be outputs from your OT solver
-    brenier_potential_flat = jnp.ones(d * d, dtype=jnp.float32) * 0.1
-    auxiliary_potential_flat = jnp.ones(d * d, dtype=jnp.float32) * 0.1
+    # Dummy Brenier potential φ (in practice, from Sinkhorn solver output.f)
+    phi_flat = jnp.ones(d * d, dtype=jnp.float32) * 0.1
 
-    # Compute gradient field from Brenier potential
-    # (In practice, use your compute_gradient_field function)
-    brenier_potential_2d = brenier_potential_flat.reshape(d, d)
-    grad_y, grad_x = jnp.gradient(brenier_potential_2d)
-    T = jnp.stack([grad_y, grad_x], axis=0)
+    # IMPORTANT: Compute auxiliary potential ψ from Brenier potential φ
+    print("    Computing auxiliary potential ψ from φ...")
+    num_iterations = 20  # Truncation parameter K for power series
+    psi_flat = compute_auxiliary_potential(phi_flat, num_iterations, d)
 
-    # Auxiliary potential
-    psi = auxiliary_potential_flat.reshape(d, d)
+    # Compute gradient field T from ψ (NOT from φ!)
+    print("    Computing gradient field T = ∇ψ...")
+    T = compute_gradient_field(psi_flat, d)
+
+    # Reshape for p gradient computation
+    psi = psi_flat.reshape(d, d)
 
     # Fixed measure (in practice, from FixedMeasureSolver)
     rho_F = jnp.ones((d, d), dtype=jnp.float32) / (d * d)
@@ -160,10 +165,14 @@ Summary:
 
 Next Steps:
   1. Integrate with FixedMeasureSolver for rho_F computation
-  2. Integrate with Sinkhorn solver for T and psi
-  3. Implement proper F gradient processing
-  4. Add convergence criteria and stopping conditions
-  5. Run full optimization loop!
+  2. Integrate with Sinkhorn solver for φ (Brenier potential)
+  3. Customize T_star_operator for your specific IFS
+  4. Implement proper F gradient processing
+  5. Add convergence criteria and stopping conditions
+  6. Run full optimization loop!
+
+Workflow Summary:
+  φ (from OT) → ψ (via compute_auxiliary_potential) → T (via compute_gradient_field)
 """)
 
 
