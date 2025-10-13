@@ -131,19 +131,31 @@ class IFSOptimizer:
               num_steps: int = 100,
               lr_F: float = 0.0001,
               lr_p: float = 0.01,
+              momentum: float = 0.0,
+              use_annealing: bool = True,
+              annealing_schedule: str = 'cosine',
               loss_type: str = 'mmd',
               mmd_bandwidths: tuple = (1.0, 5.0, 10.0, 50.0),
-              verbose: bool = True) -> Dict:
+              track_best: bool = True,
+              verbose: bool = True,
+              update_F: bool = True,
+              update_p: bool = True) -> Dict:
         """
         Solve the IFS optimization problem.
 
         Args:
             num_steps: Number of optimization steps
-            lr_F: Learning rate for F transformations
-            lr_p: Learning rate for probabilities p
+            lr_F: Learning rate for F transformations (initial value if annealing)
+            lr_p: Learning rate for probabilities p (initial value if annealing)
+            momentum: Initial momentum coefficient (0.0 = no momentum, will anneal to 0.95)
+            use_annealing: Whether to use automatic annealing schedules
+            annealing_schedule: Type of schedule ('cosine', 'exponential', 'linear', 'warmup_cosine')
             loss_type: Loss function ('mmd' or 'sinkhorn')
             mmd_bandwidths: MMD kernel bandwidths (if using MMD)
+            track_best: Track best solution during training (default: True, ~160 bytes overhead)
             verbose: Print progress during optimization
+            update_F: Whether to update F transformations during optimization (default: True)
+            update_p: Whether to update probabilities p during optimization (default: True)
 
         Returns:
             Dictionary containing:
@@ -154,6 +166,15 @@ class IFSOptimizer:
                 - 'losses': Loss history
                 - 'times': Time per step
                 - 'total_time': Total optimization time
+                - 'F_best': Best F found (if track_best=True)
+                - 'p_best': Best p found (if track_best=True)
+                - 'best_loss': Best loss value (if track_best=True)
+                - 'best_step': Step where best was found (if track_best=True)
+
+        Note:
+            When use_annealing=True (default), learning rates automatically decay from
+            their initial values to 1% of initial, and momentum increases from initial
+            to 0.95. This typically improves convergence significantly.
         """
         # Create config
         config = TrainingConfig(
@@ -163,9 +184,15 @@ class IFSOptimizer:
             lr_A=lr_F,
             lr_b=lr_F,
             lr_p=lr_p,
+            momentum=momentum,
+            use_annealing=use_annealing,
+            annealing_schedule=annealing_schedule,
             mmd_bandwidths=mmd_bandwidths,
             mmd_num_kernels=len(mmd_bandwidths),
-            verbose_freq=max(1, num_steps // 10)
+            verbose_freq=max(1, num_steps // 10),
+            update_A=update_F,
+            update_b=update_F,
+            update_p=update_p
         )
 
         # Create internal optimizer if first time
@@ -179,7 +206,8 @@ class IFSOptimizer:
             target=self.target,
             num_steps=num_steps,
             verbose=verbose,
-            return_history=True
+            return_history=True,
+            track_best=track_best
         )
 
         # Update stored parameters
@@ -202,6 +230,13 @@ class IFSOptimizer:
             'times': history['times'],
             'total_time': history['total_time']
         }
+
+        # Add best solution if tracked
+        if track_best:
+            result['F_best'] = history['F_best']
+            result['p_best'] = history['p_best']
+            result['best_loss'] = history['best_loss']
+            result['best_step'] = history['best_step']
 
         return result
 

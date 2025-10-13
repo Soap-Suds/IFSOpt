@@ -43,6 +43,8 @@ class TrainingState(NamedTuple):
         mu_prev: Previous fixed measure (d, d) - for warm-starting
         f_potential: Previous Sinkhorn f potential (d²,) - for warm-starting
         g_potential: Previous Sinkhorn g potential (d²,) - for warm-starting
+        v_F: Momentum velocity for F (n, 3, 3)
+        v_p: Momentum velocity for p (n,)
         step: Current optimization step (scalar)
         loss: Current loss value (scalar)
     """
@@ -51,6 +53,8 @@ class TrainingState(NamedTuple):
     mu_prev: jnp.ndarray    # (d, d)
     f_potential: jnp.ndarray # (d²,)
     g_potential: jnp.ndarray # (d²,)
+    v_F: jnp.ndarray        # (n, 3, 3) - momentum velocity for F
+    v_p: jnp.ndarray        # (n,) - momentum velocity for p
     step: int
     loss: float
 
@@ -110,11 +114,18 @@ class TrainingConfig:
     # Surrogate gradient
     num_power_series_terms: int = 20
 
-    # Optimizer learning rates
+    # Optimizer learning rates (INITIAL values - will be annealed)
     lr_p: float = 0.01
     lr_A: float = 0.0001
     lr_b: float = 0.001
     min_prob: float = 1e-6
+
+    # Momentum (INITIAL value - will be annealed)
+    momentum: float = 0.0
+
+    # Annealing schedule
+    use_annealing: bool = True  # Whether to use annealing schedules
+    annealing_schedule: str = 'cosine'  # 'cosine', 'exponential', 'linear', 'warmup_cosine'
 
     # Parameter update flags
     update_A: bool = True  # Whether to update A matrix
@@ -131,7 +142,8 @@ class TrainingConfig:
             self.d, self.loss_type, self.fixed_measure_eps, self.fixed_measure_max_iter,
             self.sinkhorn_eps, self.sinkhorn_threshold, self.sinkhorn_max_iter,
             self.mmd_bandwidths, self.mmd_num_kernels,
-            self.num_power_series_terms, self.lr_p, self.lr_A, self.lr_b,
+            self.num_power_series_terms, self.lr_p, self.lr_A, self.lr_b, self.momentum,
+            self.use_annealing, self.annealing_schedule,
             self.update_A, self.update_b, self.update_p
         ))
 
@@ -315,45 +327,75 @@ def create_train_step(
         )
 
         # ====================================================================
-        # STEP 4: Update Parameters
+        # STEP 4: Compute Annealed Learning Rates and Momentum
         # ====================================================================
-        from optimizer.parameter_update.adaptive import (
-            _process_all_F_gradients,
-            _momentum_update_F,
-            _momentum_update_p
+        from optimizer.annealing import (
+            cosine_annealing, exponential_annealing, linear_annealing, warmup_cosine_annealing
         )
+
+        # Select annealing function
+        if config.use_annealing:
+            if config.annealing_schedule == 'cosine':
+                annealing_fn = cosine_annealing
+            elif config.annealing_schedule == 'exponential':
+                annealing_fn = exponential_annealing
+            elif config.annealing_schedule == 'linear':
+                annealing_fn = linear_annealing
+            elif config.annealing_schedule == 'warmup_cosine':
+                annealing_fn = warmup_cosine_annealing
+            else:
+                annealing_fn = cosine_annealing  # Default fallback
+
+            # Compute annealed values
+            num_steps = config.num_steps
+            lr_A_current = annealing_fn(state.step, num_steps, config.lr_A, config.lr_A * 0.01)
+            lr_b_current = annealing_fn(state.step, num_steps, config.lr_b, config.lr_b * 0.01)
+            lr_p_current = annealing_fn(state.step, num_steps, config.lr_p, config.lr_p * 0.01)
+            momentum_current = annealing_fn(state.step, num_steps, config.momentum, 0.95)
+        else:
+            # No annealing - use constant values
+            lr_A_current = config.lr_A
+            lr_b_current = config.lr_b
+            lr_p_current = config.lr_p
+            momentum_current = config.momentum
+
+        # ====================================================================
+        # STEP 5: Update Parameters with Momentum
+        # ====================================================================
+        from optimizer.parameter_update.adaptive import _process_all_F_gradients
 
         # Process F gradients (vector fields -> matrix gradients)
         grad_F = _process_all_F_gradients(Fgrads, static_grids.coord_grid)
 
-        # Simple gradient descent (momentum=0)
-        # Update F - conditionally based on flags
-        lr_A_effective = config.lr_A if config.update_A else 0.0
-        lr_b_effective = config.lr_b if config.update_b else 0.0
+        # Apply conditional learning rates based on update flags
+        lr_A_effective = lr_A_current if config.update_A else 0.0
+        lr_b_effective = lr_b_current if config.update_b else 0.0
 
         # Create learning rate matrix
-        n = state.F.shape[0]
         lr_matrix = jnp.ones((3, 3), dtype=jnp.float32)
         lr_matrix = lr_matrix.at[:2, :2].set(lr_A_effective)  # A part
         lr_matrix = lr_matrix.at[:2, 2].set(lr_b_effective)    # b part
         lr_matrix = lr_matrix.at[2, :].set(0.0)  # Bottom row (no update)
 
-        # Gradient descent: F_new = F - lr * grad_F
-        F_new = state.F - lr_matrix[None, :, :] * grad_F
+        # Momentum update for F: v = momentum * v + lr * grad
+        v_F_new = momentum_current * state.v_F + lr_matrix[None, :, :] * grad_F
+        F_new = state.F + v_F_new
 
         # Enforce affine structure
         F_new = F_new.at[:, 2, :].set(jnp.array([0.0, 0.0, 1.0], dtype=jnp.float32))
 
-        # Update p (mirror descent) - conditionally based on flag
+        # Momentum update for p (mirror descent) - conditionally based on flag
         if config.update_p:
-            p_updated = state.p * jnp.exp(-config.lr_p * pgrad)
+            v_p_new = momentum_current * state.v_p + lr_p_current * pgrad
+            p_updated = state.p * jnp.exp(-v_p_new)
             p_updated = jnp.maximum(p_updated, config.min_prob)
             p_new = p_updated / jnp.sum(p_updated)
         else:
+            v_p_new = state.v_p  # Keep velocity unchanged
             p_new = state.p  # Keep p unchanged
 
         # ====================================================================
-        # STEP 5: Create New State
+        # STEP 6: Create New State
         # ====================================================================
         new_state = state.update(
             F=F_new,
@@ -361,6 +403,8 @@ def create_train_step(
             mu_prev=mu_F,            # Warm start for next iteration
             f_potential=f_potential,  # Warm start for next Sinkhorn
             g_potential=g_potential,
+            v_F=v_F_new,             # Update momentum velocity for F
+            v_p=v_p_new,             # Update momentum velocity for p
             step=state.step + 1,
             loss=loss
         )
@@ -508,6 +552,8 @@ class IFSOptimizer:
             mu_prev=dummy_target.copy(),
             f_potential=jnp.zeros(self.config.d ** 2, dtype=jnp.float32),
             g_potential=jnp.zeros(self.config.d ** 2, dtype=jnp.float32),
+            v_F=jnp.zeros((self.n_transforms, 3, 3), dtype=jnp.float32),
+            v_p=jnp.zeros(self.n_transforms, dtype=jnp.float32),
             step=0,
             loss=jnp.inf
         )
@@ -537,6 +583,7 @@ class IFSOptimizer:
             Initial training state
         """
         d = self.config.d
+        n = F.shape[0]
 
         # Initialize warm-start data
         if target is not None:
@@ -549,12 +596,18 @@ class IFSOptimizer:
         f_potential = jnp.zeros(d ** 2, dtype=jnp.float32)
         g_potential = jnp.zeros(d ** 2, dtype=jnp.float32)
 
+        # Initialize momentum velocities to zero
+        v_F = jnp.zeros((n, 3, 3), dtype=jnp.float32)
+        v_p = jnp.zeros(n, dtype=jnp.float32)
+
         return TrainingState(
             F=F,
             p=p,
             mu_prev=mu_prev,
             f_potential=f_potential,
             g_potential=g_potential,
+            v_F=v_F,
+            v_p=v_p,
             step=0,
             loss=jnp.inf
         )
@@ -566,7 +619,8 @@ class IFSOptimizer:
         target: jnp.ndarray,
         num_steps: Optional[int] = None,
         verbose: bool = True,
-        return_history: bool = True
+        return_history: bool = True,
+        track_best: bool = True
     ) -> Tuple[TrainingState, Optional[dict]]:
         """
         Run the complete training loop.
@@ -578,10 +632,12 @@ class IFSOptimizer:
             num_steps: Number of training steps (uses config default if None)
             verbose: Print progress information
             return_history: Return training history (loss per step)
+            track_best: Track best solution found during training (minimal overhead)
 
         Returns:
             final_state: Final training state
-            history: Dictionary with 'losses' and 'times' (if return_history=True)
+            history: Dictionary with 'losses', 'times', and optionally
+                    'F_best', 'p_best', 'best_loss', 'best_step' (if track_best=True)
         """
         if not self._warmed_up:
             self.warmup(verbose=verbose)
@@ -624,6 +680,13 @@ class IFSOptimizer:
         times = []
         total_time_start = time.perf_counter()
 
+        # Initialize best solution tracking
+        if track_best:
+            best_F = state.F.copy()
+            best_p = state.p.copy()
+            best_loss = float('inf')
+            best_step = 0
+
         for step in range(num_steps):
             step_start = time.perf_counter()
 
@@ -636,18 +699,29 @@ class IFSOptimizer:
             step_time = time.perf_counter() - step_start
             total_time = time.perf_counter() - total_time_start
 
+            current_loss = float(state.loss)
+
             if return_history:
-                losses.append(float(state.loss))
+                losses.append(current_loss)
                 times.append(step_time)
+
+            # Track best solution
+            if track_best and current_loss < best_loss:
+                best_F = state.F.copy()
+                best_p = state.p.copy()
+                best_loss = current_loss
+                best_step = step
 
             # Logging
             if verbose and (step % self.config.verbose_freq == 0 or step == num_steps - 1):
-                print(f"{step:6d} | {float(state.loss):12.6e} | {step_time*1000:9.2f}ms | {total_time:9.2f}s")
+                print(f"{step:6d} | {current_loss:12.6e} | {step_time*1000:9.2f}ms | {total_time:9.2f}s")
 
         if verbose:
             print("-" * 70)
             print(f"\nTraining complete!")
             print(f"  Final loss: {float(state.loss):.6e}")
+            if track_best:
+                print(f"  Best loss: {best_loss:.6e} (at step {best_step})")
             print(f"  Total time: {total_time:.2f}s")
             print(f"  Average step time: {(total_time/num_steps)*1000:.2f}ms")
             print()
@@ -658,6 +732,12 @@ class IFSOptimizer:
                 'times': times,
                 'total_time': total_time
             }
+            # Add best solution if tracked
+            if track_best:
+                history['F_best'] = best_F
+                history['p_best'] = best_p
+                history['best_loss'] = best_loss
+                history['best_step'] = best_step
             return state, history
         else:
             return state, None
