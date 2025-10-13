@@ -35,7 +35,7 @@ def T_star_operator(potential: jax.Array, side_length: int) -> jax.Array:
     the specific IFS being optimized.
 
     Args:
-        potential: Flattened potential field (d*d,)
+        potential: Flattened gradient potential field (d*d,)
         side_length: Grid dimension d
 
     Returns:
@@ -50,7 +50,7 @@ def T_star_operator(potential: jax.Array, side_length: int) -> jax.Array:
 @partial(jax.jit, static_argnames=['num_iterations', 'side_length'])
 def compute_auxiliary_potential(phi_F: jnp.ndarray, num_iterations: int, side_length: int) -> jnp.ndarray:
     """
-    Computes the auxiliary potential ψ from the Brenier potential φ.
+    Computes the auxiliary potential ψ from the gradient potential φ.
 
     Uses the truncated power series: ψ = Σ_{k=0}^{K} (T*)^k φ
     where T* is the adjoint operator associated with the IFS.
@@ -78,7 +78,7 @@ def compute_gradient_field(potential_flat: jnp.ndarray, side_length: int) -> jnp
     """
     Computes the gradient vector field T from a scalar potential.
 
-    This should be applied to ψ (auxiliary potential), not φ (Brenier potential).
+    This should be applied to ψ (auxiliary potential), not φ (gradient potential).
 
     Args:
         potential_flat: Flattened scalar field (d*d,)
@@ -312,8 +312,8 @@ class SurrogateGradientSolver:
         rho_F = fixed_measure_solver.solve(F=F, p=p)
 
         # Get OT potentials
-        T = compute_gradient_field(brenier_potential, d)
         psi = auxiliary_potential.reshape(d, d)
+        T = compute_gradient_field(auxiliary_potential, d)
 
         # Compute gradients (no recompilation!)
         Fgrads = solver.compute_F_gradients(F, p, T, rho_F)
@@ -382,7 +382,7 @@ class SurrogateGradientSolver:
         Args:
             F: Transformation matrices (n, 3, 3)
             p: Probability vector (n,)
-            T: Gradient vector field (2, d, d) from Brenier potential
+            T: Gradient vector field (2, d, d) from Auxiliary potential
             rho_F: Fixed measure (d, d)
             verbose: Print computation info
 

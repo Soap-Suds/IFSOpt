@@ -3,6 +3,9 @@ Core solver implementation with maximum performance optimization.
 
 The design separates static (compilation-dependent) and dynamic (data-dependent)
 components to avoid recompilation in optimization loops.
+
+This implementation uses FORWARD SPLATTING for pushforward computation,
+eliminating the need for inverse transformation matrices.
 """
 
 import jax
@@ -16,98 +19,78 @@ from typing import List, Tuple, Optional
 # These compile once per unique combination of static arguments (d, eps, etc.)
 # ============================================================================
 
-@jax.jit
-def _precompute_transforms(F: jnp.ndarray) -> Tuple[jnp.ndarray, jnp.ndarray]:
-    """
-    Compute inverse transformations and Jacobian determinants.
-    JIT-compiled for efficiency.
-
-    Args:
-        F: Transformation matrices (n, 3, 3)
-
-    Returns:
-        F_inv: Inverse matrices (n, 3, 3)
-        jac_dets: Absolute Jacobian determinants (n,)
-    """
-    F_inv = jnp.linalg.inv(F)
-    A = F[:, :2, :2]
-    jac_dets = jnp.abs(jnp.linalg.det(A))
-    return F_inv, jac_dets
-
-
 @partial(jax.jit, static_argnames=('d',))
-def _compute_transformed_grid(base_grid: jnp.ndarray, f_inv: jnp.ndarray, d: int) -> jnp.ndarray:
+def _single_pushforward(mu: jnp.ndarray, base_grid: jnp.ndarray, f: jnp.ndarray,
+                        prob: float, d: int) -> jnp.ndarray:
     """
-    Apply inverse transformation to base grid and convert to pixel coordinates.
+    Compute push-forward for a single transformation using forward splatting.
 
-    Args:
-        base_grid: Homogeneous coordinates grid (d*d, 3)
-        f_inv: Inverse transformation matrix (3, 3)
-        d: Grid dimension
-
-    Returns:
-        Pixel coordinates for map_coordinates (2, d, d)
-    """
-    # Apply inverse transformation
-    transformed = f_inv @ base_grid.T
-
-    # De-homogenize
-    x_norm = transformed[0] / transformed[2]
-    y_norm = transformed[1] / transformed[2]
-
-    # Convert to pixel indices [0, d-1]
-    x_pixel = x_norm * (d - 1.0)
-    y_pixel = y_norm * (d - 1.0)
-
-    # Stack as (y, x) for map_coordinates
-    coords = jnp.stack([
-        y_pixel.reshape(d, d),
-        x_pixel.reshape(d, d)
-    ], axis=0)
-
-    return coords
-
-
-@partial(jax.jit, static_argnames=('d',))
-def _single_pushforward(mu: jnp.ndarray, base_grid: jnp.ndarray, f_inv: jnp.ndarray,
-                        jac_det: float, prob: float, d: int) -> jnp.ndarray:
-    """
-    Compute push-forward for a single transformation.
+    This method applies the FORWARD transformation and uses bilinear splatting
+    to distribute mass, completely eliminating the need for inverse matrices.
 
     Args:
         mu: Current measure (d, d)
         base_grid: Base grid in homogeneous coordinates (d*d, 3)
-        f_inv: Inverse transformation matrix (3, 3)
-        jac_det: Jacobian determinant (scalar)
+        f: Forward transformation matrix (3, 3)
         prob: Probability weight (scalar)
         d: Grid dimension
 
     Returns:
         Weighted pushed measure (d, d)
     """
-    coords = _compute_transformed_grid(base_grid, f_inv, d)
+    # Apply forward transformation
+    transformed = f @ base_grid.T
 
-    pushed = jax.scipy.ndimage.map_coordinates(
-        mu, coords, order=1, mode='constant', cval=0.0
-    )
+    # De-homogenize and convert to pixel coordinates
+    scale_factor = d - 1.0
+    x_pixel = (transformed[0] / transformed[2]) * scale_factor
+    y_pixel = (transformed[1] / transformed[2]) * scale_factor
 
-    # Apply Jacobian correction
-    pushed = jnp.where(jac_det > 1e-9, pushed / jac_det, pushed)
+    # Prepare mass to splat
+    mass_flat = mu.ravel()
 
-    return prob * pushed
+    # Bilinear splatting coordinates
+    y_floor = jnp.floor(y_pixel).astype(jnp.int32)
+    x_floor = jnp.floor(x_pixel).astype(jnp.int32)
+    y_ceil = y_floor + 1
+    x_ceil = x_floor + 1
+
+    # Compute bilinear weights
+    dy = y_pixel - y_floor
+    dx = x_pixel - x_floor
+
+    w_tl = ((1 - dy) * (1 - dx)).reshape(d, d)
+    w_tr = ((1 - dy) * dx).reshape(d, d)
+    w_bl = (dy * (1 - dx)).reshape(d, d)
+    w_br = (dy * dx).reshape(d, d)
+
+    # Reshape coordinates and mass
+    y_floor = y_floor.reshape(d, d)
+    x_floor = x_floor.reshape(d, d)
+    y_ceil = y_ceil.reshape(d, d)
+    x_ceil = x_ceil.reshape(d, d)
+    mass_grid = mass_flat.reshape(d, d)
+
+    # Splat mass to target grid
+    output_mu = jnp.zeros_like(mu)
+    output_mu = output_mu.at[y_floor, x_floor].add(mass_grid * w_tl)
+    output_mu = output_mu.at[y_floor, x_ceil].add(mass_grid * w_tr)
+    output_mu = output_mu.at[y_ceil, x_floor].add(mass_grid * w_bl)
+    output_mu = output_mu.at[y_ceil, x_ceil].add(mass_grid * w_br)
+
+    return prob * output_mu
 
 
 @partial(jax.jit, static_argnames=('d',))
-def _push_forward_step(mu: jnp.ndarray, base_grid: jnp.ndarray, F_inv: jnp.ndarray,
-                       jac_dets: jnp.ndarray, p: jnp.ndarray, d: int) -> jnp.ndarray:
+def _push_forward_step(mu: jnp.ndarray, base_grid: jnp.ndarray, F: jnp.ndarray,
+                       p: jnp.ndarray, d: int) -> jnp.ndarray:
     """
     Compute full push-forward: Σ p_i * (f_i)_# μ
 
     Args:
         mu: Current measure (d, d)
         base_grid: Base grid (d*d, 3)
-        F_inv: Inverse transformations (n, 3, 3)
-        jac_dets: Jacobian determinants (n,)
+        F: Forward transformations (n, 3, 3)
         p: Probability weights (n,)
         d: Grid dimension
 
@@ -116,28 +99,27 @@ def _push_forward_step(mu: jnp.ndarray, base_grid: jnp.ndarray, F_inv: jnp.ndarr
     """
     # Vectorize over all transformations
     pushed_components = jax.vmap(
-        _single_pushforward, in_axes=(None, None, 0, 0, 0, None)
-    )(mu, base_grid, F_inv, jac_dets, p, d)
+        _single_pushforward, in_axes=(None, None, 0, 0, None)
+    )(mu, base_grid, F, p, d)
 
     mu_next = jnp.sum(pushed_components, axis=0)
     return mu_next / mu_next.sum()
 
 
 @partial(jax.jit, static_argnames=('d', 'eps', 'max_iterations', 'min_iterations'))
-def _solve_fixed_measure(F_inv: jnp.ndarray, jac_dets: jnp.ndarray, p: jnp.ndarray,
-                         mu_initial: jnp.ndarray, base_grid: jnp.ndarray,
-                         d: int, eps: float, max_iterations: int, min_iterations: int
+def _solve_fixed_measure(F: jnp.ndarray, p: jnp.ndarray, mu_initial: jnp.ndarray,
+                         base_grid: jnp.ndarray, d: int, eps: float,
+                         max_iterations: int, min_iterations: int
                          ) -> Tuple[jnp.ndarray, int, float]:
     """
     Solve for fixed measure using iterative push-forward.
 
     This is the main computation kernel. It compiles once per unique combination
     of (d, eps, max_iterations, min_iterations) and can be reused with different
-    F_inv, jac_dets, p, mu_initial values without recompilation.
+    F, p, mu_initial values without recompilation.
 
     Args:
-        F_inv: Inverse transformations (n, 3, 3)
-        jac_dets: Jacobian determinants (n,)
+        F: Forward transformations (n, 3, 3) - NO INVERSES NEEDED
         p: Probability weights (n,)
         mu_initial: Initial measure (d, d)
         base_grid: Base grid (d*d, 3)
@@ -159,7 +141,7 @@ def _solve_fixed_measure(F_inv: jnp.ndarray, jac_dets: jnp.ndarray, p: jnp.ndarr
 
     def body_fun(state):
         mu, iteration, _ = state
-        mu_next = _push_forward_step(mu, base_grid, F_inv, jac_dets, p, d)
+        mu_next = _push_forward_step(mu, base_grid, F, p, d)
         w_inf = jnp.max(jnp.abs(mu - mu_next))
         return mu_next, iteration + 1, w_inf
 
@@ -179,6 +161,9 @@ class FixedMeasureSolver:
 
     This solver is designed for use in optimization loops where F and p change
     frequently. The solver compiles once and reuses compiled code across calls.
+
+    IMPLEMENTATION: Uses forward splatting for pushforward computation,
+    completely eliminating the need for computing inverse transformations.
 
     Usage:
         # Initialize once with static parameters
@@ -288,12 +273,10 @@ class FixedMeasureSolver:
             mu_initial = jnp.asarray(mu, dtype=jnp.float32)
             mu_initial = mu_initial / mu_initial.sum()
 
-        # Precompute transforms
-        F_inv, jac_dets = _precompute_transforms(F_jax)
-
         # Solve (this is the JIT-compiled hotpath)
+        # NOTE: No inverse computation needed - uses forward transformations directly!
         final_mu, iters, w_inf = _solve_fixed_measure(
-            F_inv, jac_dets, p_jax, mu_initial, self.base_grid,
+            F_jax, p_jax, mu_initial, self.base_grid,
             self.d, self.eps, self.max_iterations, self.min_iterations
         )
 
