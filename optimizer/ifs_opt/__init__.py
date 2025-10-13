@@ -8,8 +8,7 @@ using optimal transport and surrogate gradients.
 Main Components:
 - orchestrator: Training loop and state management
 - ifs: Fixed measure computation and transformations
-- wasserstein: Optimal transport and gradient computation
-- optimizer: Parameter update rules
+- mmd: MMD loss computation
 
 Quick Start:
     ```python
@@ -32,35 +31,9 @@ Quick Start:
     ```
 """
 
-from ifs_opt.orchestrator import (
-    IFSOptimizer,
-    TrainingConfig,
-    TrainingState,
-    StaticGrids,
-)
-
-# MMD loss components
-from ifs_opt.mmd import (
-    create_gaussian_kernel_fft,
-    create_multiscale_kernel_ffts,
-    compute_mmd_potential,
-    compute_mmd_distance,
-    compute_mmd_loss_and_potential,
-)
-
 __version__ = '1.0.0'
 
-__all__ = [
-    # Core orchestrator
-    'IFSOptimizer',
-    'TrainingConfig',
-    'TrainingState',
-    'StaticGrids',
+# Note: This module contains low-level orchestrator components.
+# For simple usage, use optimizer.IFSOptimizer instead.
 
-    # MMD loss functions
-    'create_gaussian_kernel_fft',
-    'create_multiscale_kernel_ffts',
-    'compute_mmd_potential',
-    'compute_mmd_distance',
-    'compute_mmd_loss_and_potential',
-]
+__all__ = []

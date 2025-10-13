@@ -195,17 +195,13 @@ def create_train_step(
         d = config.d
 
         # ====================================================================
-        # STEP 1: Compute Fixed Measure
+        # STEP 1: Compute Fixed Measure (using splatting - NO INVERSES!)
         # ====================================================================
-        # Import internal JIT functions to avoid Python control flow
-        from fixed_measure.core import _precompute_transforms, _solve_fixed_measure
+        from optimizer.fixed_measure.core import _solve_fixed_measure
 
-        # Precompute inverse transforms and Jacobians
-        F_inv, jac_dets = _precompute_transforms(state.F)
-
-        # Solve for fixed measure (this is pure JIT-compiled)
+        # Solve for fixed measure using forward transforms (splatting method)
         mu_F, _, _ = _solve_fixed_measure(
-            F_inv, jac_dets, state.p, state.mu_prev,
+            state.F, state.p, state.mu_prev,
             static_grids.base_grid_homogeneous,
             d, config.fixed_measure_eps,
             config.fixed_measure_max_iter,
@@ -261,14 +257,24 @@ def create_train_step(
             # -----------------------------------------------------------------
             # MMD Path
             # -----------------------------------------------------------------
-            from ifs_opt.mmd import compute_mmd_loss_and_potential
+            import sys
+            sys.path.insert(0, '/home/spud/IFSOpt/MMD/src')
+            from mmd import compute_mmd_potential, compute_mmd_distance
 
             # Normalize measures
             mu_F_normalized = mu_F / mu_F.sum()
             target_normalized = target / target.sum()
 
-            # Compute MMD loss and potential using precomputed FFT kernels
-            loss, phi_2d = compute_mmd_loss_and_potential(
+            # Compute MMD potential
+            phi_2d = compute_mmd_potential(
+                mu_F_normalized,
+                target_normalized,
+                static_grids.mmd_kernel_ffts,
+                config.mmd_num_kernels
+            )
+
+            # Compute MMD loss
+            loss = compute_mmd_distance(
                 mu_F_normalized,
                 target_normalized,
                 static_grids.mmd_kernel_ffts,
@@ -288,8 +294,8 @@ def create_train_step(
         # ====================================================================
         # STEP 3: Compute Surrogate Gradients
         # ====================================================================
-        from surrogate_gradients import compute_auxiliary_potential, compute_gradient_field
-        from surrogate_gradients.core import _compute_F_gradients_kernel, _compute_p_gradient_kernel
+        from optimizer.surrogate_gradients import compute_auxiliary_potential, compute_gradient_field
+        from optimizer.surrogate_gradients.core import _compute_F_gradients_kernel, _compute_p_gradient_kernel
 
         # Compute auxiliary potential from phi_F (works for both Brenier and MMD potentials)
         psi_flat = compute_auxiliary_potential(
@@ -311,24 +317,38 @@ def create_train_step(
         # ====================================================================
         # STEP 4: Update Parameters
         # ====================================================================
-        from parameter_update.core import (
+        from optimizer.parameter_update.adaptive import (
             _process_all_F_gradients,
-            _gradient_descent_F_uniform,
-            _mirror_descent_p_uniform
+            _momentum_update_F,
+            _momentum_update_p
         )
 
         # Process F gradients (vector fields -> matrix gradients)
-        grad_F = _process_all_F_gradients(Fgrads, static_grids.coord_grid, d)
+        grad_F = _process_all_F_gradients(Fgrads, static_grids.coord_grid)
 
-        # Update F (gradient descent) - conditionally based on flags
-        # Set learning rates to 0 if update is disabled
+        # Simple gradient descent (momentum=0)
+        # Update F - conditionally based on flags
         lr_A_effective = config.lr_A if config.update_A else 0.0
         lr_b_effective = config.lr_b if config.update_b else 0.0
-        F_new = _gradient_descent_F_uniform(state.F, -grad_F, lr_A_effective, lr_b_effective)
+
+        # Create learning rate matrix
+        n = state.F.shape[0]
+        lr_matrix = jnp.ones((3, 3), dtype=jnp.float32)
+        lr_matrix = lr_matrix.at[:2, :2].set(lr_A_effective)  # A part
+        lr_matrix = lr_matrix.at[:2, 2].set(lr_b_effective)    # b part
+        lr_matrix = lr_matrix.at[2, :].set(0.0)  # Bottom row (no update)
+
+        # Gradient descent: F_new = F - lr * grad_F
+        F_new = state.F - lr_matrix[None, :, :] * grad_F
+
+        # Enforce affine structure
+        F_new = F_new.at[:, 2, :].set(jnp.array([0.0, 0.0, 1.0], dtype=jnp.float32))
 
         # Update p (mirror descent) - conditionally based on flag
         if config.update_p:
-            p_new = _mirror_descent_p_uniform(state.p, -pgrad, config.lr_p, config.min_prob)
+            p_updated = state.p * jnp.exp(-config.lr_p * pgrad)
+            p_updated = jnp.maximum(p_updated, config.min_prob)
+            p_new = p_updated / jnp.sum(p_updated)
         else:
             p_new = state.p  # Keep p unchanged
 
@@ -391,9 +411,9 @@ class IFSOptimizer:
         self.n_transforms = n_transforms
 
         # Import solver classes
-        from fixed_measure import FixedMeasureSolver
-        from surrogate_gradients import SurrogateGradientSolver
-        from parameter_update import ParameterUpdater
+        from optimizer.fixed_measure import FixedMeasureSolver
+        from optimizer.surrogate_gradients import SurrogateGradientSolver
+        from optimizer.parameter_update import MomentumParameterUpdater as ParameterUpdater
 
         # Initialize solvers with configuration
         self.fixed_measure_solver = FixedMeasureSolver(
@@ -405,17 +425,8 @@ class IFSOptimizer:
 
         self.gradient_solver = SurrogateGradientSolver(d=config.d)
 
-        self.parameter_updater = ParameterUpdater(
-            d=config.d,
-            default_lr_p=config.lr_p,
-            default_lr_A=config.lr_A,
-            default_lr_b=config.lr_b,
-            min_prob=config.min_prob,
-            check_gradients=False,  # Disable for speed in training loop
-            update_A=config.update_A,
-            update_b=config.update_b,
-            update_p=config.update_p
-        )
+        # Note: ParameterUpdater not used in orchestrator - uses internal JIT functions
+        self.parameter_updater = None
 
         # Create Sinkhorn solver (imported lazily)
         from Sinkhorn.src.ifst import Sinkhorn
@@ -428,13 +439,19 @@ class IFSOptimizer:
         )
 
         # Pre-compute static grids
-        from ifs_opt.ifs import create_base_grid_homogeneous, create_coord_grid
+        from optimizer.ifs_opt.ifs.transformations import create_base_grid_homogeneous, create_coord_grid
 
         # Pre-compute MMD kernel FFTs if using MMD loss
+        import sys
+        sys.path.insert(0, '/home/spud/IFSOpt/MMD/src')
+        from mmd import create_gaussian_kernel_fft
+
         mmd_kernel_ffts = None
         if config.loss_type == 'mmd':
-            from ifs_opt.mmd import create_multiscale_kernel_ffts
-            mmd_kernel_ffts = create_multiscale_kernel_ffts(config.d, config.mmd_bandwidths)
+            mmd_kernel_ffts = tuple(
+                create_gaussian_kernel_fft(config.d, bandwidth)
+                for bandwidth in config.mmd_bandwidths
+            )
 
         self.static_grids = StaticGrids(
             base_grid_homogeneous=create_base_grid_homogeneous(config.d),
@@ -473,9 +490,7 @@ class IFSOptimizer:
             print(f"[2/4] Gradient solver (d={self.config.d})...")
         self.gradient_solver.warmup(n_transforms=self.n_transforms, verbose=False)
 
-        if verbose:
-            print(f"[3/4] Parameter updater (d={self.config.d})...")
-        self.parameter_updater.warmup(n_transforms=self.n_transforms, verbose=False)
+        # Note: Parameter updater warmup not needed - uses JIT functions directly
 
         # Warmup full training step (this is the expensive one)
         if verbose:
